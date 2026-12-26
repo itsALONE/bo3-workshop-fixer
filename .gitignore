@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target/
+
+# Windows executables & debug symbols
+*.exe
+*.pdb
+*.dll
+*.ilk
+*.exp
+
+# App staging & local temporary files
+*.bo3fix.part
+*.bo3fix.tmp_link
+*.tmp
+*.temp
+*.bak
+*.log
+
+# OS & editor metadata
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
