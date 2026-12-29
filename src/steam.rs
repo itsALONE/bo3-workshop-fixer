@@ -4,8 +4,11 @@ use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
 
 pub const BO3_APP_ID: &str = "311210";
+pub const BO3_DEFAULT_INSTALL_DIR_NAME: &str = "Call of Duty Black Ops III";
 pub const DEFAULT_WORKSHOP_FALLBACK: &str =
     r"C:\Program Files (x86)\Steam\steamapps\workshop\content\311210";
+pub const DEFAULT_PLAYERS_FALLBACK: &str =
+    r"C:\Program Files (x86)\Steam\steamapps\common\Call of Duty Black Ops III\players";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetectionSource {
@@ -32,6 +35,7 @@ pub struct DetectionResult {
     pub path: PathBuf,
     pub source: DetectionSource,
     pub steam_root: Option<PathBuf>,
+    pub library_root: Option<PathBuf>,
 }
 
 /// Auto-detect the Black Ops III Steam Workshop folder (`steamapps\workshop\content\311210`).
@@ -48,6 +52,7 @@ pub fn detect_bo3_workshop_dir() -> DetectionResult {
         path: PathBuf::from(DEFAULT_WORKSHOP_FALLBACK),
         source: DetectionSource::DefaultFallback,
         steam_root,
+        library_root: None,
     }
 }
 
@@ -108,6 +113,7 @@ pub fn resolve_from_steam_root(steam_root: &Path) -> Option<DetectionResult> {
                         path: workshop_dir,
                         source: DetectionSource::RegistryLibraryVdf,
                         steam_root: Some(steam_root.to_path_buf()),
+                        library_root: Some(entry.path.clone()),
                     });
                 }
             }
@@ -133,6 +139,7 @@ pub fn resolve_from_steam_root(steam_root: &Path) -> Option<DetectionResult> {
                 path: workshop_dir,
                 source: DetectionSource::SteamLibraryExists,
                 steam_root: Some(steam_root.to_path_buf()),
+                library_root: Some(lib.clone()),
             });
         }
     }
@@ -146,6 +153,7 @@ pub fn resolve_from_steam_root(steam_root: &Path) -> Option<DetectionResult> {
                 path: workshop_content_path(lib),
                 source: DetectionSource::SteamLibraryExists,
                 steam_root: Some(steam_root.to_path_buf()),
+                library_root: Some(lib.clone()),
             });
         }
     }
@@ -156,6 +164,7 @@ pub fn resolve_from_steam_root(steam_root: &Path) -> Option<DetectionResult> {
             path: workshop_content_path(steam_root),
             source: DetectionSource::DefaultFallback,
             steam_root: Some(steam_root.to_path_buf()),
+            library_root: Some(steam_root.to_path_buf()),
         });
     }
 
@@ -168,6 +177,144 @@ pub fn workshop_content_path(library_root: &Path) -> PathBuf {
         .join("workshop")
         .join("content")
         .join(BO3_APP_ID)
+}
+
+pub fn bo3_players_path(library_root: &Path) -> PathBuf {
+    let steamapps = library_root.join("steamapps");
+    bo3_players_from_steamapps(&steamapps)
+}
+
+fn bo3_players_from_steamapps(steamapps: &Path) -> PathBuf {
+    let install_dir = read_appmanifest_installdir(steamapps)
+        .unwrap_or_else(|| BO3_DEFAULT_INSTALL_DIR_NAME.to_string());
+    steamapps.join("common").join(install_dir).join("players")
+}
+
+/// Resolve the Black Ops III `players\` folder (`steamapps\common\Call of Duty Black Ops III\players`)
+/// using the active workshop path, detected Steam library root, and `libraryfolders.vdf`.
+pub fn resolve_bo3_players_dir(
+    workshop_dir: &Path,
+    library_root: Option<&Path>,
+    steam_root: Option<&Path>,
+) -> (PathBuf, DetectionSource) {
+    // 1. Check sibling `steamapps` derived directly from the active `...\steamapps\workshop\content\311210` path.
+    let mut derived_candidate: Option<PathBuf> = None;
+    if let Some(steamapps) = derive_steamapps_from_workshop(workshop_dir) {
+        let candidate = bo3_players_from_steamapps(&steamapps);
+        if candidate.is_dir() {
+            return (candidate, DetectionSource::SteamLibraryExists);
+        }
+        derived_candidate = Some(candidate);
+    }
+
+    // 2. Check the VDF-detected Steam library root.
+    let mut vdf_candidate: Option<PathBuf> = None;
+    if let Some(lib) = library_root {
+        let candidate = bo3_players_path(lib);
+        if candidate.is_dir() {
+            return (candidate, DetectionSource::RegistryLibraryVdf);
+        }
+        vdf_candidate = Some(candidate);
+    }
+
+    // 3. Scan every Steam library listed in `libraryfolders.vdf` (in case workshop and base game differ).
+    if let Some(root) = steam_root {
+        let vdf_candidates = [
+            root.join("steamapps").join("libraryfolders.vdf"),
+            root.join("config").join("libraryfolders.vdf"),
+        ];
+        for vdf_path in &vdf_candidates {
+            if let Ok(content) = fs::read_to_string(vdf_path) {
+                for entry in parse_library_folders_vdf(&content) {
+                    let candidate = bo3_players_path(&entry.path);
+                    if candidate.is_dir() {
+                        return (candidate, DetectionSource::RegistryLibraryVdf);
+                    }
+                }
+                break;
+            }
+        }
+        let root_players = bo3_players_path(root);
+        if root_players.is_dir() {
+            return (root_players, DetectionSource::SteamLibraryExists);
+        }
+    }
+
+    // 4. Return best predicted path (even if not yet present on disk) or standard default fallback.
+    if let Some(c) = vdf_candidate.or(derived_candidate) {
+        return (c, DetectionSource::DefaultFallback);
+    }
+    (
+        PathBuf::from(DEFAULT_PLAYERS_FALLBACK),
+        DetectionSource::DefaultFallback,
+    )
+}
+
+/// If the user picks the BO3 game root folder (`Call of Duty Black Ops III`) or a Steam root folder
+/// via Browse, automatically resolve its nested `players\` directory when present.
+pub fn resolve_picked_players_dir(selected: &Path) -> PathBuf {
+    if selected.join("bindings_0.cfg").is_file() || selected.join("bindings_1.cfg").is_file() {
+        return selected.to_path_buf();
+    }
+
+    let candidates = [
+        selected.join("players"),
+        selected
+            .join("common")
+            .join(BO3_DEFAULT_INSTALL_DIR_NAME)
+            .join("players"),
+        selected
+            .join("steamapps")
+            .join("common")
+            .join(BO3_DEFAULT_INSTALL_DIR_NAME)
+            .join("players"),
+    ];
+
+    candidates
+        .into_iter()
+        .find(|p| p.is_dir())
+        .unwrap_or_else(|| selected.to_path_buf())
+}
+
+fn derive_steamapps_from_workshop(workshop_dir: &Path) -> Option<PathBuf> {
+    let content = workshop_dir.parent()?;
+    let workshop = content.parent()?;
+    let steamapps = workshop.parent()?;
+    if steamapps
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("steamapps"))
+    {
+        Some(steamapps.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn read_appmanifest_installdir(steamapps: &Path) -> Option<String> {
+    let manifest_path = steamapps.join(format!("appmanifest_{BO3_APP_ID}.acf"));
+    let content = fs::read_to_string(manifest_path).ok()?;
+    let tokens = tokenize_vdf(&content);
+    let mut idx = 0;
+    let root_entries = parse_vdf_pairs(&tokens, &mut idx);
+
+    for (key, value) in root_entries {
+        if key.eq_ignore_ascii_case("AppState")
+            && let VdfValue::Block(fields) = value
+        {
+            for (fk, fv) in fields {
+                if fk.eq_ignore_ascii_case("installdir")
+                    && let VdfValue::Str(dir) = fv
+                {
+                    let trimmed = dir.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// If the user accidentally selected a parent folder (e.g., Steam root, `steamapps`, or `workshop`),
@@ -501,6 +648,24 @@ mod tests {
                 .join("content")
                 .join("311210")
         );
+        assert_eq!(res.library_root.as_deref(), Some(second_lib.as_path()));
+
+        // Create BO3 players folder in the second library and verify players resolution!
+        let expected_players = second_lib
+            .join("steamapps")
+            .join("common")
+            .join(BO3_DEFAULT_INSTALL_DIR_NAME)
+            .join("players");
+        fs::create_dir_all(&expected_players).unwrap();
+
+        let (players_dir, src) =
+            resolve_bo3_players_dir(&res.path, res.library_root.as_deref(), Some(&steam_root));
+        assert_eq!(players_dir, expected_players);
+        assert_eq!(src, DetectionSource::SteamLibraryExists);
+
+        // Selecting the BO3 root folder auto-resolves nested `players`
+        let game_root = expected_players.parent().unwrap();
+        assert_eq!(resolve_picked_players_dir(game_root), expected_players);
 
         let _ = fs::remove_dir_all(&base);
     }

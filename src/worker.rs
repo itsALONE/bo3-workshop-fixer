@@ -41,6 +41,12 @@ pub enum WorkerCommand {
     Shutdown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderPickTarget {
+    Workshop,
+    Players,
+}
+
 #[derive(Debug)]
 pub enum WorkerEvent {
     ScanStarted {
@@ -88,7 +94,10 @@ pub enum WorkerEvent {
         free_disk_bytes: Option<u64>,
         bo3_running: bool,
     },
-    FolderPicked(Option<PathBuf>),
+    FolderPicked {
+        target: FolderPickTarget,
+        path: Option<PathBuf>,
+    },
 }
 
 /// Manages a single lightweight background thread for scanning, fixing, and reclaiming files,
@@ -159,19 +168,31 @@ impl BackgroundWorker {
     }
 
     /// Spawn the native Windows folder picker (`rfd`) off the UI thread so window repaints stay smooth.
-    pub fn spawn_folder_picker(&self, initial_dir: Option<PathBuf>) {
+    pub fn spawn_folder_picker(&self, target: FolderPickTarget, initial_dir: Option<PathBuf>) {
         let tx = self.event_tx.clone();
         let ctx = self.egui_ctx.clone();
+        let title = match target {
+            FolderPickTarget::Workshop => "Select Black Ops III Steam Workshop Folder (311210)",
+            FolderPickTarget::Players => {
+                "Select Black Ops III Config Folder (Call of Duty Black Ops III\\players)"
+            }
+        };
         let _ = thread::Builder::new()
             .name("bo3-folder-dialog".to_string())
             .spawn(move || {
-                let mut dialog = rfd::FileDialog::new()
-                    .set_title("Select Black Ops III Steam Workshop Folder (311210)");
+                let mut dialog = rfd::FileDialog::new().set_title(title);
                 if let Some(dir) = initial_dir {
                     dialog = dialog.set_directory(dir);
                 }
                 let picked = dialog.pick_folder();
-                send_event(&tx, &ctx, WorkerEvent::FolderPicked(picked));
+                send_event(
+                    &tx,
+                    &ctx,
+                    WorkerEvent::FolderPicked {
+                        target,
+                        path: picked,
+                    },
+                );
             });
     }
 

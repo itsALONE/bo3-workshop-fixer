@@ -2,6 +2,7 @@
 
 mod fixer;
 mod formatting;
+mod keybinds;
 mod platform;
 mod scanner;
 mod steam;

@@ -1,7 +1,8 @@
 use crate::formatting::{current_time_hms, format_bytes};
+use crate::keybinds::{self, KeybindsInspection, PRESET_KEYS, RestartKeybindConfig};
 use crate::scanner::{FileStatus, MapEntry, MapStatus, ScanOptions, TargetPrefix};
 use crate::steam::{self, DetectionSource};
-use crate::worker::{BackgroundWorker, LogLevel, WorkerEvent};
+use crate::worker::{BackgroundWorker, FolderPickTarget, LogLevel, WorkerEvent};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Id, Key, Layout,
     Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
@@ -137,8 +138,20 @@ enum RowAction {
     ToggleExpand(String),
 }
 
+#[derive(Debug, Clone)]
+struct KeybindsModalState {
+    open: bool,
+    players_path_input: String,
+    detection_label: String,
+    config: RestartKeybindConfig,
+    inspection: KeybindsInspection,
+    feedback: Option<(LogLevel, String)>,
+}
+
 pub struct Bo3FixerApp {
     worker: BackgroundWorker,
+    steam_root: Option<PathBuf>,
+    steam_library_root: Option<PathBuf>,
     workshop_path_input: String,
     active_workshop_path: PathBuf,
     path_exists_cached: bool,
@@ -160,6 +173,7 @@ pub struct Bo3FixerApp {
     progress: FixProgressState,
     last_run_badge: Option<(String, Color32, Color32, Color32)>,
     reclaim_modal: Option<ReclaimModalTarget>,
+    keybinds_modal: KeybindsModalState,
 
     filter_tab: FilterTab,
     sort_column: SortColumn,
@@ -186,10 +200,28 @@ impl Bo3FixerApp {
         let initial_path_str = initial_path.to_string_lossy().into_owned();
         let detection_label = detection.source.short_badge().to_string();
 
+        let (players_dir, players_src) = steam::resolve_bo3_players_dir(
+            &initial_path,
+            detection.library_root.as_deref(),
+            detection.steam_root.as_deref(),
+        );
+        let initial_keybinds_inspection = keybinds::inspect_players_dir(&players_dir);
+        let initial_keybinds_cfg = config_from_inspection(&initial_keybinds_inspection);
+        let keybinds_modal = KeybindsModalState {
+            open: false,
+            players_path_input: players_dir.to_string_lossy().into_owned(),
+            detection_label: players_src.short_badge().to_string(),
+            config: initial_keybinds_cfg,
+            inspection: initial_keybinds_inspection,
+            feedback: None,
+        };
+
         let worker = BackgroundWorker::spawn(cc.egui_ctx.clone());
 
         let mut app = Self {
             worker,
+            steam_root: detection.steam_root.clone(),
+            steam_library_root: detection.library_root.clone(),
             workshop_path_input: initial_path_str,
             active_workshop_path: initial_path.clone(),
             path_exists_cached,
@@ -207,6 +239,7 @@ impl Bo3FixerApp {
             progress: FixProgressState::default(),
             last_run_badge: None,
             reclaim_modal: None,
+            keybinds_modal,
             filter_tab: FilterTab::All,
             sort_column: SortColumn::Status,
             sort_ascending: true,
@@ -445,7 +478,52 @@ impl Bo3FixerApp {
             current.parent().filter(|p| p.is_dir()).map(PathBuf::from)
         };
         self.browse_dialog_open = true;
-        self.worker.spawn_folder_picker(initial_dir);
+        self.worker
+            .spawn_folder_picker(FolderPickTarget::Workshop, initial_dir);
+    }
+
+    fn open_players_browse_dialog(&mut self) {
+        if self.browse_dialog_open {
+            return;
+        }
+        let current = PathBuf::from(self.keybinds_modal.players_path_input.trim());
+        let initial_dir = if current.is_dir() {
+            Some(current)
+        } else {
+            current.parent().filter(|p| p.is_dir()).map(PathBuf::from)
+        };
+        self.browse_dialog_open = true;
+        self.worker
+            .spawn_folder_picker(FolderPickTarget::Players, initial_dir);
+    }
+
+    fn open_keybinds_modal(&mut self) {
+        // Re-resolve players path automatically if current players path does not exist yet
+        // (e.g., user changed Workshop folder to another drive).
+        let current = PathBuf::from(self.keybinds_modal.players_path_input.trim());
+        if !current.is_dir() {
+            let (resolved, src) = steam::resolve_bo3_players_dir(
+                &self.active_workshop_path,
+                self.steam_library_root.as_deref(),
+                self.steam_root.as_deref(),
+            );
+            if resolved.is_dir() || self.keybinds_modal.detection_label != "Manual" {
+                self.keybinds_modal.players_path_input = resolved.to_string_lossy().into_owned();
+                self.keybinds_modal.detection_label = src.short_badge().to_string();
+            }
+        }
+        self.refresh_keybinds_inspection(true);
+        self.keybinds_modal.feedback = None;
+        self.keybinds_modal.open = true;
+    }
+
+    fn refresh_keybinds_inspection(&mut self, sync_inputs_if_active: bool) {
+        let dir = PathBuf::from(self.keybinds_modal.players_path_input.trim());
+        let insp = keybinds::inspect_players_dir(&dir);
+        if sync_inputs_if_active && insp.has_any_active_bind() {
+            self.keybinds_modal.config = config_from_inspection(&insp);
+        }
+        self.keybinds_modal.inspection = insp;
     }
 
     fn open_path_in_explorer(&mut self, path: &Path) {
@@ -483,6 +561,13 @@ impl Bo3FixerApp {
             return;
         }
 
+        if self.keybinds_modal.open {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.keybinds_modal.open = false;
+            }
+            return;
+        }
+
         let ctrl_f = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F));
         if ctrl_f {
             self.focus_search_next_frame = true;
@@ -507,17 +592,33 @@ impl Bo3FixerApp {
     fn poll_worker_events(&mut self) {
         while let Some(event) = self.worker.try_recv() {
             match event {
-                WorkerEvent::FolderPicked(picked) => {
+                WorkerEvent::FolderPicked { target, path } => {
                     self.browse_dialog_open = false;
-                    if let Some(selected) = picked {
-                        self.workshop_path_input = selected.to_string_lossy().into_owned();
-                        self.detection_label = "Manual".to_string();
-                        self.refresh_cached_path_exists();
-                        self.push_log(
-                            LogLevel::Info,
-                            format!("Selected workshop folder: {}", selected.display()),
-                        );
-                        self.trigger_scan();
+                    if let Some(selected) = path {
+                        match target {
+                            FolderPickTarget::Workshop => {
+                                self.workshop_path_input = selected.to_string_lossy().into_owned();
+                                self.detection_label = "Manual".to_string();
+                                self.refresh_cached_path_exists();
+                                self.push_log(
+                                    LogLevel::Info,
+                                    format!("Selected workshop folder: {}", selected.display()),
+                                );
+                                self.trigger_scan();
+                            }
+                            FolderPickTarget::Players => {
+                                let resolved = steam::resolve_picked_players_dir(&selected);
+                                self.keybinds_modal.players_path_input =
+                                    resolved.to_string_lossy().into_owned();
+                                self.keybinds_modal.detection_label = "Manual".to_string();
+                                self.keybinds_modal.feedback = None;
+                                self.refresh_keybinds_inspection(true);
+                                self.push_log(
+                                    LogLevel::Info,
+                                    format!("Selected BO3 players folder: {}", resolved.display()),
+                                );
+                            }
+                        }
                     }
                 }
                 WorkerEvent::ScanStarted { root } => {
@@ -748,9 +849,9 @@ impl Bo3FixerApp {
                     };
                     draw_pill(ui, badge_text, badge_fg, badge_bg, badge_border);
 
-                    // Right-anchored Prefix Switch + Browse/Rescan; Path Edit fills remaining center width
-                    let right_reserved = 368.0;
-                    let path_width = (ui.available_width() - right_reserved).max(160.0);
+                    // Right-anchored Prefix Switch + Browse/Rescan/Keybinds; Path Edit fills remaining center width
+                    let right_reserved = 456.0;
+                    let path_width = (ui.available_width() - right_reserved).max(145.0);
 
                     let (enter_pressed, edited) = ui
                         .add_enabled_ui(!busy, |ui| {
@@ -819,6 +920,66 @@ impl Bo3FixerApp {
                         .clicked()
                     {
                         self.trigger_scan();
+                    }
+
+                    let binds_active = self.keybinds_modal.inspection.has_any_active_bind();
+                    let binds_locked = self.keybinds_modal.inspection.all_existing_read_only();
+                    let mut kb_job = egui::text::LayoutJob::default();
+                    if binds_active {
+                        kb_job.append(
+                            "● ",
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::proportional(9.5),
+                                color: if binds_locked {
+                                    STATUS_GREEN
+                                } else {
+                                    STATUS_YELLOW
+                                },
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    kb_job.append(
+                        "Keybinds",
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(12.0),
+                            color: if self.keybinds_modal.open {
+                                Color32::WHITE
+                            } else {
+                                TEXT_PRIMARY
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    let keybinds_btn = egui::Button::new(egui::WidgetText::from(kb_job))
+                        .fill(if self.keybinds_modal.open {
+                            Color32::from_rgb(35, 42, 56)
+                        } else {
+                            BG_SURFACE
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if self.keybinds_modal.open {
+                                ACCENT_ORANGE_BRIGHT
+                            } else if binds_active && binds_locked {
+                                STATUS_GREEN_BORDER
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(80.0, 28.0));
+
+                    if ui
+                        .add(keybinds_btn)
+                        .on_hover_text(
+                            "Configure BO3 fast_restart & map_restart keybinds in players\\bindings_0.cfg & bindings_1.cfg",
+                        )
+                        .clicked()
+                    {
+                        self.open_keybinds_modal();
                     }
 
                     // Right-aligned Segmented Target Prefix Switch
@@ -1338,51 +1499,18 @@ impl Bo3FixerApp {
                         ui.label(RichText::new("Ready.").size(11.5).color(TEXT_MUTED));
                     }
 
-                    // Right: Drive Free Space + Collapsible Log Drawer Toggle
+                    // Right: Drive Free Space + Collapsible Log Drawer Toggle (vector chevron!)
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
 
-                        let arrow = if self.log_drawer_open { "▾" } else { "▴" };
-                        let log_label = if self.log_unread_errors > 0 && !self.log_drawer_open {
-                            format!(
-                                "Logs ({}) • {}! {arrow}",
-                                self.logs.len(),
-                                self.log_unread_errors
-                            )
-                        } else {
-                            format!("Logs ({}) {arrow}", self.logs.len())
-                        };
-
-                        let log_btn =
-                            egui::Button::new(RichText::new(log_label).size(11.5).strong().color(
-                                if self.log_drawer_open {
-                                    TEXT_PRIMARY
-                                } else if self.log_unread_errors > 0 {
-                                    STATUS_YELLOW
-                                } else {
-                                    TEXT_SECONDARY
-                                },
-                            ))
-                            .fill(if self.log_drawer_open {
-                                Color32::from_rgb(35, 42, 56)
-                            } else {
-                                BG_SURFACE
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if self.log_drawer_open {
-                                    ACCENT_ORANGE_BRIGHT
-                                } else {
-                                    BORDER_SUBTLE
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(Vec2::new(96.0, 22.0));
-
-                        if ui
-                            .add(log_btn)
-                            .on_hover_text("Toggle scrollable activity log drawer")
-                            .clicked()
+                        if draw_logs_toggle_button(
+                            ui,
+                            self.log_drawer_open,
+                            self.logs.len(),
+                            self.log_unread_errors,
+                        )
+                        .on_hover_text("Toggle scrollable activity log drawer")
+                        .clicked()
                         {
                             self.log_drawer_open = !self.log_drawer_open;
                             if self.log_drawer_open {
@@ -1883,6 +2011,466 @@ impl Bo3FixerApp {
             );
         }
     }
+
+    fn render_keybinds_modal(&mut self, ctx: &egui::Context) {
+        if !self.keybinds_modal.open {
+            return;
+        }
+
+        let mut close_requested = false;
+        let mut browse_players = false;
+        let mut open_players_explorer = false;
+        let mut refresh_needed = false;
+        let mut apply_requested = false;
+        let mut unlock_requested = false;
+
+        egui::Modal::new(Id::unique("bo3_fast_restart_keybinds_modal")).show(ctx, |ui| {
+            ui.set_width(510.0);
+
+            // Header
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Fast Restart Keybinds")
+                            .size(16.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Edits players\\bindings_0.cfg & bindings_1.cfg cleanly (no memory injection)",
+                        )
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    if draw_icon_clear_button(ui)
+                        .on_hover_text("Close (Esc)")
+                        .clicked()
+                    {
+                        close_requested = true;
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // 1. BO3 players\ Folder Path Row
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("BO3 players\\ Folder:")
+                        .size(12.0)
+                        .strong()
+                        .color(TEXT_SECONDARY),
+                );
+                let (b_fg, b_bg, b_border, b_txt) =
+                    if self.keybinds_modal.inspection.players_dir_exists {
+                        (
+                            STATUS_GREEN,
+                            STATUS_GREEN_BG,
+                            STATUS_GREEN_BORDER,
+                            self.keybinds_modal.detection_label.as_str(),
+                        )
+                    } else {
+                        (
+                            STATUS_ORANGE,
+                            STATUS_ORANGE_BG,
+                            STATUS_ORANGE_BORDER,
+                            "Not Found",
+                        )
+                    };
+                draw_pill(ui, b_txt, b_fg, b_bg, b_border);
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let path_w = (ui.available_width() - 134.0).max(200.0);
+                let resp = ui.add_sized(
+                    [path_w, 27.0],
+                    egui::TextEdit::singleline(&mut self.keybinds_modal.players_path_input)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text(r"...\steamapps\common\Call of Duty Black Ops III\players"),
+                );
+                if resp.changed() {
+                    self.keybinds_modal.detection_label = "Custom".to_string();
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    refresh_needed = true;
+                }
+
+                let browse_btn = egui::Button::new(
+                    RichText::new(if self.browse_dialog_open {
+                        "..."
+                    } else {
+                        "Browse"
+                    })
+                    .size(11.5)
+                    .color(TEXT_PRIMARY),
+                )
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(62.0, 27.0));
+
+                if ui
+                    .add_enabled(!self.browse_dialog_open, browse_btn)
+                    .clicked()
+                {
+                    browse_players = true;
+                }
+
+                let folder_btn =
+                    egui::Button::new(RichText::new("Folder").size(11.5).color(TEXT_PRIMARY))
+                        .fill(BG_SURFACE)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(Vec2::new(58.0, 27.0));
+
+                if ui
+                    .add_enabled(
+                        self.keybinds_modal.inspection.players_dir_exists,
+                        folder_btn,
+                    )
+                    .on_hover_text("Open players\\ folder in Windows Explorer")
+                    .clicked()
+                {
+                    open_players_explorer = true;
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // 2. Live Config Status Summary Card
+            egui::Frame::new()
+                .fill(BG_APP)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    let insp = &self.keybinds_modal.inspection;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("STATUS")
+                                .size(10.5)
+                                .strong()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+
+                        if insp.has_any_active_bind() {
+                            let mut parts = Vec::new();
+                            if let Some(k) = insp.active_fast_restart_key() {
+                                parts.push(format!("{k}=fast_restart"));
+                            }
+                            if let Some(k) = insp.active_map_restart_key() {
+                                parts.push(format!("{k}=map_restart"));
+                            }
+                            draw_pill(
+                                ui,
+                                &format!("Active: {}", parts.join(", ")),
+                                STATUS_GREEN,
+                                STATUS_GREEN_BG,
+                                STATUS_GREEN_BORDER,
+                            );
+                        } else {
+                            draw_pill(
+                                ui,
+                                "No Restart Binds Active",
+                                STATUS_GRAY,
+                                STATUS_GRAY_BG,
+                                STATUS_GRAY_BORDER,
+                            );
+                        }
+
+                        if insp.all_existing_read_only() {
+                            draw_pill(
+                                ui,
+                                "Read-Only",
+                                STATUS_CYAN,
+                                STATUS_CYAN_BG,
+                                STATUS_CYAN_BORDER,
+                            );
+                        } else if insp.any_read_only() {
+                            draw_pill(
+                                ui,
+                                "Partial Read-Only",
+                                STATUS_YELLOW,
+                                STATUS_YELLOW_BG,
+                                STATUS_YELLOW_BORDER,
+                            );
+                        } else if insp.any_cfg_exists() {
+                            draw_pill(
+                                ui,
+                                "Writable",
+                                STATUS_GRAY,
+                                STATUS_GRAY_BG,
+                                STATUS_GRAY_BORDER,
+                            );
+                        }
+
+                        if insp.any_backup_exists() {
+                            draw_pill(
+                                ui,
+                                ".bak Saved",
+                                STATUS_CYAN,
+                                STATUS_CYAN_BG,
+                                STATUS_CYAN_BORDER,
+                            );
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    for file in &insp.files {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&file.file_name)
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            if !file.exists {
+                                draw_micro_tag(ui, "Not Found", STATUS_ORANGE, STATUS_ORANGE_BG);
+                            } else if file.read_only {
+                                draw_micro_tag(ui, "Read-Only (Locked)", STATUS_CYAN, STATUS_CYAN_BG);
+                            } else {
+                                draw_micro_tag(ui, "Writable", STATUS_GRAY, BG_SURFACE);
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let detail = match (
+                                    file.fast_restart_key.as_deref(),
+                                    file.map_restart_key.as_deref(),
+                                ) {
+                                    (Some(f), Some(m)) => {
+                                        format!("fast_restart={f}  •  map_restart={m}")
+                                    }
+                                    (Some(f), None) => format!("fast_restart={f}"),
+                                    (None, Some(m)) => format!("map_restart={m}"),
+                                    (None, None) => "default binds".to_string(),
+                                };
+                                ui.label(
+                                    RichText::new(detail)
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(TEXT_SECONDARY),
+                                );
+                            });
+                        });
+                    }
+                });
+
+            ui.add_space(10.0);
+
+            // 3. Keybind Configuration Controls
+            egui::Frame::new()
+                .fill(BG_APP)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    render_keybind_picker_row(
+                        ui,
+                        "fast_restart_key_combo",
+                        "Fast Restart",
+                        "fast_restart  (instant round 1 reset)",
+                        &mut self.keybinds_modal.config.fast_restart_enabled,
+                        &mut self.keybinds_modal.config.fast_restart_key,
+                    );
+                    ui.add_space(8.0);
+                    render_keybind_picker_row(
+                        ui,
+                        "map_restart_key_combo",
+                        "Map Restart",
+                        "map_restart  (full map & script reload)",
+                        &mut self.keybinds_modal.config.map_restart_enabled,
+                        &mut self.keybinds_modal.config.map_restart_key,
+                    );
+                    self.keybinds_modal.config.sanitize();
+                });
+
+            let validation_err = self.keybinds_modal.config.validate().err();
+            if let Some(ref err) = validation_err {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err).size(11.5).color(STATUS_ORANGE));
+            }
+
+            // 4. Note Banner (Host/Solo + Unlock reminder)
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(STATUS_YELLOW_BG)
+                .stroke(Stroke::new(1.0, STATUS_YELLOW_BORDER))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Works in Solo & Co-Op (Host only). Use Unlock before changing other in-game keybinds.",
+                        )
+                        .size(11.5)
+                        .color(STATUS_YELLOW),
+                    );
+                });
+
+            if self.bo3_running {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "BlackOps3.exe is running — restart the game after applying so BO3 reloads the updated config.",
+                    )
+                    .size(11.0)
+                    .color(STATUS_ORANGE),
+                );
+            }
+
+            // Optional inline result banner
+            if let Some((level, ref msg)) = self.keybinds_modal.feedback {
+                ui.add_space(8.0);
+                let (fg, bg, border) = match level {
+                    LogLevel::Success => (STATUS_GREEN, STATUS_GREEN_BG, STATUS_GREEN_BORDER),
+                    LogLevel::Warning => (STATUS_YELLOW, STATUS_YELLOW_BG, STATUS_YELLOW_BORDER),
+                    LogLevel::Error => (
+                        Color32::from_rgb(248, 113, 113),
+                        Color32::from_rgb(54, 18, 22),
+                        DANGER_RED,
+                    ),
+                    LogLevel::Info => (TEXT_PRIMARY, BG_SURFACE, BORDER_SUBTLE),
+                };
+                egui::Frame::new()
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(msg).size(11.5).color(fg));
+                    });
+            }
+
+            // 5. Action Footer: Remove / Unlock (left) | Close + Apply & Lock (right)
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let any_cfg = self.keybinds_modal.inspection.any_cfg_exists();
+                let unlock_btn = egui::Button::new(
+                    RichText::new("Remove / Unlock")
+                        .size(12.0)
+                        .strong()
+                        .color(if any_cfg { TEXT_PRIMARY } else { TEXT_MUTED }),
+                )
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(124.0, 30.0));
+
+                if ui
+                    .add_enabled(any_cfg, unlock_btn)
+                    .on_hover_text(
+                        "Remove custom fast_restart/map_restart binds and clear Read-Only on bindings_0.cfg & bindings_1.cfg",
+                    )
+                    .clicked()
+                {
+                    unlock_requested = true;
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let can_apply = any_cfg && validation_err.is_none();
+                    let apply_btn = egui::Button::new(
+                        RichText::new("Apply & Lock")
+                            .size(12.5)
+                            .strong()
+                            .color(if can_apply {
+                                Color32::WHITE
+                            } else {
+                                TEXT_MUTED
+                            }),
+                    )
+                    .fill(if can_apply {
+                        ACCENT_ORANGE
+                    } else {
+                        BG_SURFACE
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if can_apply {
+                            ACCENT_ORANGE_BRIGHT
+                        } else {
+                            BORDER_SUBTLE
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(118.0, 30.0));
+
+                    if ui
+                        .add_enabled(can_apply, apply_btn)
+                        .on_hover_text(
+                            "Create one-time .bak backup, write binds to bindings_0.cfg & bindings_1.cfg, and lock Read-Only",
+                        )
+                        .clicked()
+                    {
+                        apply_requested = true;
+                    }
+
+                    let close_btn = egui::Button::new(
+                        RichText::new("Close").size(12.0).color(TEXT_PRIMARY),
+                    )
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(72.0, 30.0));
+
+                    if ui.add(close_btn).clicked() {
+                        close_requested = true;
+                    }
+                });
+            });
+        });
+
+        if refresh_needed {
+            self.refresh_keybinds_inspection(true);
+        }
+        if browse_players {
+            self.open_players_browse_dialog();
+        }
+        if open_players_explorer {
+            let dir = PathBuf::from(self.keybinds_modal.players_path_input.trim());
+            self.open_path_in_explorer(&dir);
+        }
+        if apply_requested {
+            let dir = PathBuf::from(self.keybinds_modal.players_path_input.trim());
+            let cfg = self.keybinds_modal.config.clone();
+            match keybinds::apply_and_lock(&dir, &cfg) {
+                Ok(report) => {
+                    self.push_log(LogLevel::Success, format!("[Keybinds] {}", report.summary));
+                    self.keybinds_modal.feedback = Some((LogLevel::Success, report.summary));
+                    self.refresh_keybinds_inspection(false);
+                }
+                Err(err) => {
+                    self.push_log(LogLevel::Error, format!("[Keybinds] {err}"));
+                    self.keybinds_modal.feedback = Some((LogLevel::Error, err));
+                    self.refresh_keybinds_inspection(false);
+                }
+            }
+        }
+        if unlock_requested {
+            let dir = PathBuf::from(self.keybinds_modal.players_path_input.trim());
+            match keybinds::remove_and_unlock(&dir) {
+                Ok(report) => {
+                    self.push_log(LogLevel::Success, format!("[Keybinds] {}", report.summary));
+                    self.keybinds_modal.feedback = Some((LogLevel::Success, report.summary));
+                    self.refresh_keybinds_inspection(false);
+                }
+                Err(err) => {
+                    self.push_log(LogLevel::Error, format!("[Keybinds] {err}"));
+                    self.keybinds_modal.feedback = Some((LogLevel::Error, err));
+                    self.refresh_keybinds_inspection(false);
+                }
+            }
+        }
+        if close_requested {
+            self.keybinds_modal.open = false;
+        }
+    }
 }
 
 impl eframe::App for Bo3FixerApp {
@@ -1899,6 +2487,7 @@ impl eframe::App for Bo3FixerApp {
         self.render_bottom_footer_and_logs(ui);
         self.render_map_table(ui);
         self.render_reclaim_modal(ui.ctx());
+        self.render_keybinds_modal(ui.ctx());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2025,23 +2614,21 @@ fn render_single_map_row(
     let col_files = 240.0_f32.min((total_w * 0.29).max(175.0));
     let col_title = (total_w - col_status - col_actions - col_files - 24.0).max(150.0);
 
-    // 1. Expand Chevron + Status Badge
+    // 1. Vector Expand Chevron + Status Badge
     child_ui.allocate_ui_with_layout(
         Vec2::new(col_status, inner_rect.height()),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let chevron = if map.files.is_empty() {
-                " "
-            } else if is_expanded {
-                "▾"
-            } else {
-                "▸"
-            };
-            ui.add_sized(
-                [10.0, 18.0],
-                egui::Label::new(RichText::new(chevron).size(11.5).color(TEXT_MUTED)),
-            );
+            let (chevron_rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 18.0), Sense::hover());
+            if !map.files.is_empty() {
+                let (dir, color) = if is_expanded {
+                    (ChevronDir::Down, ACCENT_ORANGE_BRIGHT)
+                } else {
+                    (ChevronDir::Right, TEXT_MUTED)
+                };
+                paint_chevron(ui.painter(), chevron_rect.center(), 3.3, dir, color);
+            }
             draw_status_badge(ui, map.status);
         },
     );
@@ -2453,6 +3040,181 @@ fn toggle_chip(
     ui.add(btn).on_hover_text(tooltip)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChevronDir {
+    Up,
+    Down,
+    Right,
+}
+
+/// Draw a crisp anti-aliased vector chevron with `egui::Painter` so UI arrows never rely on
+/// missing Unicode triangle glyphs (`□`).
+fn paint_chevron(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    dir: ChevronDir,
+    color: Color32,
+) {
+    let points = match dir {
+        ChevronDir::Right => vec![
+            Pos2::new(center.x - radius * 0.45, center.y - radius),
+            Pos2::new(center.x + radius * 0.55, center.y),
+            Pos2::new(center.x - radius * 0.45, center.y + radius),
+        ],
+        ChevronDir::Down => vec![
+            Pos2::new(center.x - radius, center.y - radius * 0.45),
+            Pos2::new(center.x, center.y + radius * 0.55),
+            Pos2::new(center.x + radius, center.y - radius * 0.45),
+        ],
+        ChevronDir::Up => vec![
+            Pos2::new(center.x - radius, center.y + radius * 0.45),
+            Pos2::new(center.x, center.y - radius * 0.55),
+            Pos2::new(center.x + radius, center.y + radius * 0.45),
+        ],
+    };
+    painter.add(egui::Shape::line(points, Stroke::new(1.6, color)));
+}
+
+/// Compact footer toggle button for the Activity Log drawer with a painted vector chevron.
+fn draw_logs_toggle_button(
+    ui: &mut egui::Ui,
+    open: bool,
+    log_count: usize,
+    unread_errors: usize,
+) -> egui::Response {
+    let label = if unread_errors > 0 && !open {
+        format!("Logs ({log_count}) • {unread_errors}!")
+    } else {
+        format!("Logs ({log_count})")
+    };
+
+    let fg = if open {
+        TEXT_PRIMARY
+    } else if unread_errors > 0 {
+        STATUS_YELLOW
+    } else {
+        TEXT_SECONDARY
+    };
+
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label, egui::FontId::proportional(11.5), fg);
+    let width = (galley.size().x + 30.0).max(96.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let bg = if open {
+        Color32::from_rgb(35, 42, 56)
+    } else if resp.hovered() {
+        Color32::from_rgb(36, 44, 58)
+    } else {
+        BG_SURFACE
+    };
+    let border = if open {
+        ACCENT_ORANGE_BRIGHT
+    } else if resp.hovered() {
+        BORDER_ACTIVE
+    } else {
+        BORDER_SUBTLE
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(5), bg);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let text_pos = Pos2::new(rect.min.x + 9.0, rect.center().y - galley.size().y * 0.5);
+    p.galley(text_pos, galley, fg);
+
+    let chevron_center = Pos2::new(rect.max.x - 11.0, rect.center().y);
+    paint_chevron(
+        p,
+        chevron_center,
+        3.2,
+        if open {
+            ChevronDir::Down
+        } else {
+            ChevronDir::Up
+        },
+        fg,
+    );
+
+    resp
+}
+
+fn config_from_inspection(insp: &KeybindsInspection) -> RestartKeybindConfig {
+    if !insp.has_any_active_bind() {
+        return RestartKeybindConfig::default();
+    }
+    let fast = insp.active_fast_restart_key();
+    let map = insp.active_map_restart_key();
+    RestartKeybindConfig {
+        fast_restart_enabled: fast.is_some(),
+        fast_restart_key: fast.unwrap_or("L").to_string(),
+        map_restart_enabled: map.is_some(),
+        map_restart_key: map.unwrap_or("P").to_string(),
+    }
+}
+
+fn render_keybind_picker_row(
+    ui: &mut egui::Ui,
+    combo_salt: &str,
+    label: &str,
+    subtitle: &str,
+    enabled: &mut bool,
+    key_value: &mut String,
+) {
+    ui.horizontal(|ui| {
+        ui.checkbox(enabled, "");
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new(label).size(12.5).strong().color(if *enabled {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            }));
+            ui.label(
+                RichText::new(subtitle)
+                    .size(10.5)
+                    .monospace()
+                    .color(TEXT_MUTED),
+            );
+        });
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_enabled_ui(*enabled, |ui| {
+                egui::ComboBox::from_id_salt(combo_salt)
+                    .width(86.0)
+                    .selected_text("Presets")
+                    .show_ui(ui, |ui| {
+                        for &preset in PRESET_KEYS {
+                            let selected = key_value.eq_ignore_ascii_case(preset);
+                            if ui.selectable_label(selected, preset).clicked() {
+                                *key_value = preset.to_string();
+                            }
+                        }
+                    });
+
+                ui.add_sized(
+                    [78.0, 26.0],
+                    egui::TextEdit::singleline(key_value)
+                        .font(egui::TextStyle::Monospace)
+                        .align(egui::Align2::CENTER_CENTER)
+                        .hint_text("KEY"),
+                );
+            });
+        });
+    });
+}
+
 fn sortable_header(
     ui: &mut egui::Ui,
     width: f32,
@@ -2460,32 +3222,39 @@ fn sortable_header(
     is_active: bool,
     ascending: bool,
 ) -> bool {
-    let label = if is_active {
-        format!("{title} {}", if ascending { "▲" } else { "▼" })
-    } else {
-        title.to_string()
-    };
-    let color = if is_active {
-        ACCENT_ORANGE_BRIGHT
-    } else {
-        TEXT_MUTED
-    };
-
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    ui.painter().text(
-        Pos2::new(rect.min.x, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(11.0),
-        if resp.hovered() && !is_active {
-            TEXT_PRIMARY
-        } else {
-            color
-        },
-    );
+    let color = if is_active {
+        ACCENT_ORANGE_BRIGHT
+    } else if resp.hovered() {
+        TEXT_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
+
+    let galley =
+        ui.painter()
+            .layout_no_wrap(title.to_string(), egui::FontId::proportional(11.0), color);
+    let text_w = galley.size().x;
+    let text_pos = Pos2::new(rect.min.x, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(text_pos, galley, color);
+
+    if is_active {
+        let chevron_center = Pos2::new(rect.min.x + text_w + 9.0, rect.center().y);
+        paint_chevron(
+            ui.painter(),
+            chevron_center,
+            3.0,
+            if ascending {
+                ChevronDir::Up
+            } else {
+                ChevronDir::Down
+            },
+            color,
+        );
+    }
     resp.clicked()
 }
 
