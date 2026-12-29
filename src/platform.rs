@@ -40,6 +40,20 @@ pub fn are_hardlinked_together(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Open a URL (such as `steam://rungameid/311210` or `https://...`) via the native OS handler.
+/// Uses Win32 `ShellExecuteW` on Windows so no intermediate `cmd.exe` window ever flashes.
+pub fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win32::shell_execute_open(url)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("URL launching is only supported on Windows.".to_string())
+    }
+}
+
 /// Inspect whether a single file has more than 1 hardlink (`nNumberOfLinks > 1`).
 #[allow(dead_code)]
 pub fn file_link_count(path: &Path) -> Option<u32> {
@@ -66,6 +80,7 @@ mod win32 {
     type Handle = *mut c_void;
     const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const SW_SHOWNORMAL: i32 = 1;
     const MAX_PATH: usize = 260;
 
     #[repr(C)]
@@ -123,6 +138,49 @@ mod win32 {
         fn Process32FirstW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
         fn Process32NextW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
         fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: Handle,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    pub(super) fn shell_execute_open(target: &str) -> Result<(), String> {
+        use std::ffi::OsStr;
+
+        let verb: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let wide_target: Vec<u16> = OsStr::new(target)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // SAFETY: Both `verb` and `wide_target` are NUL-terminated UTF-16 buffers valid for the call.
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                wide_target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+
+        if result > 32 {
+            Ok(())
+        } else {
+            Err(format!("Windows ShellExecuteW failed (code {result})"))
+        }
     }
 
     struct HandleGuard(Handle);

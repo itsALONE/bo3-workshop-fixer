@@ -5,13 +5,16 @@ use crate::fixer::{
 use crate::formatting::format_bytes;
 use crate::platform::{available_disk_space, is_bo3_running};
 use crate::scanner::{MapEntry, ScanOptions, scan_single_map, scan_workshop_dir};
+use crate::updater::{self, UpdateInfo};
 use eframe::egui;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const BO3_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
@@ -98,17 +101,23 @@ pub enum WorkerEvent {
         target: FolderPickTarget,
         path: Option<PathBuf>,
     },
+    /// Emitted by the 3-second background monitor whenever `BlackOps3.exe` starts or exits.
+    Bo3ProcessState(bool),
+    /// Emitted once on startup if a newer stable GitHub Release is detected.
+    UpdateAvailable(UpdateInfo),
 }
 
-/// Manages a single lightweight background thread for scanning, fixing, and reclaiming files,
-/// plus off-thread native folder dialogs so the `egui` render thread never blocks.
+/// Manages a lightweight background worker thread for scanning, fixing, and reclaiming files,
+/// a 3-second Condvar-backed `BlackOps3.exe` monitor, and one-shot off-thread dialogs/update checks.
 pub struct BackgroundWorker {
     cmd_tx: Sender<WorkerCommand>,
     event_tx: Sender<WorkerEvent>,
     event_rx: Receiver<WorkerEvent>,
     cancel_flag: Arc<AtomicBool>,
+    monitor_stop: Arc<(Mutex<bool>, Condvar)>,
     egui_ctx: egui::Context,
     handle: Option<JoinHandle<()>>,
+    monitor_handle: Option<JoinHandle<()>>,
 }
 
 impl BackgroundWorker {
@@ -127,14 +136,41 @@ impl BackgroundWorker {
             })
             .expect("failed to spawn background worker thread");
 
+        let monitor_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let monitor_stop_ref = Arc::clone(&monitor_stop);
+        let monitor_tx = event_tx.clone();
+        let monitor_ctx = egui_ctx.clone();
+
+        let monitor_handle = thread::Builder::new()
+            .name("bo3-proc-watch".to_string())
+            .spawn(move || {
+                bo3_process_monitor_loop(monitor_stop_ref, monitor_tx, monitor_ctx);
+            })
+            .expect("failed to spawn BO3 process monitor thread");
+
         Self {
             cmd_tx,
             event_tx,
             event_rx,
             cancel_flag,
+            monitor_stop,
             egui_ctx,
             handle: Some(handle),
+            monitor_handle: Some(monitor_handle),
         }
+    }
+
+    /// Run a silent, one-shot off-thread GitHub latest release check via native WinHTTP.
+    pub fn spawn_update_check(&self) {
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let _ = thread::Builder::new()
+            .name("bo3-update-check".to_string())
+            .spawn(move || {
+                if let Some(info) = updater::check_for_update() {
+                    send_event(&tx, &ctx, WorkerEvent::UpdateAvailable(info));
+                }
+            });
     }
 
     pub fn request_scan(&self, root: PathBuf, options: ScanOptions) {
@@ -207,9 +243,56 @@ impl BackgroundWorker {
     pub fn shutdown(&mut self) {
         self.cancel_flag.store(true, Ordering::Relaxed);
         let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
+
+        let (lock, cvar) = &*self.monitor_stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        if let Some(handle) = self.monitor_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn bo3_process_monitor_loop(
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    event_tx: Sender<WorkerEvent>,
+    ctx: egui::Context,
+) {
+    let mut last_running = is_bo3_running();
+    send_event(&event_tx, &ctx, WorkerEvent::Bo3ProcessState(last_running));
+
+    let (lock, cvar) = &*stop;
+    let Ok(mut stopped) = lock.lock() else {
+        return;
+    };
+
+    while !*stopped {
+        let (guard, _) = match cvar.wait_timeout(stopped, BO3_POLL_INTERVAL) {
+            Ok(res) => res,
+            Err(_) => break,
+        };
+        stopped = guard;
+        if *stopped {
+            break;
+        }
+        drop(stopped);
+
+        let running = is_bo3_running();
+        if running != last_running {
+            last_running = running;
+            send_event(&event_tx, &ctx, WorkerEvent::Bo3ProcessState(running));
+        }
+
+        stopped = match lock.lock() {
+            Ok(g) => g,
+            Err(_) => break,
+        };
     }
 }
 

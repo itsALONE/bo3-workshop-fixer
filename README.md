@@ -32,6 +32,7 @@ Grab the latest standalone `bo3-workshop-fixer.exe` (~4.1 MB, single `.exe`, zer
   - **No Loc Files (Gray):** Map uses base `zm_*` files only and requires no localization files.
 - **One-Click Reclaim Disk Space:** Safely removes generated `ea_*` / `aa_*` files **only** after verifying their original `en_*` twin exists in the same folder—making it effortless to free tens of gigabytes of old full copies or switch to 0-byte Hardlink Mode.
 - **Fast Restart Keybinds (`fast_restart` / `map_restart`):** Auto-detects BO3's `players\` folder and safely updates `bindings_0.cfg` & `bindings_1.cfg` with a one-time `.bak` backup, Read-Only locking, and one-click **Remove / Unlock**—zero memory injection.
+- **Live BO3 Status, One-Click Steam Launch & Silent Update Check:** Automatically watches `BlackOps3.exe` every 3 seconds so running-game warnings update live without rescanning, includes a **Launch BO3** button (`steam://rungameid/311210`), and checks GitHub Releases once in the background via native WinHTTP (zero extra TLS/HTTP crates).
 - **100% Non-Destructive & Atomic Safety:**
   - Never deletes, renames, or modifies original `en_*` files or base map files (`zm_*.ff`, `zm_*.xpak`).
   - Stages full copies into temporary `.bo3fix.part` files with atomic rename on completion and automatic cleanup on cancel/error.

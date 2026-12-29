@@ -7,6 +7,7 @@ mod platform;
 mod scanner;
 mod steam;
 mod ui;
+mod updater;
 mod worker;
 
 use eframe::egui;
@@ -17,8 +18,8 @@ fn main() -> eframe::Result<()> {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("BO3 Workshop Fixer")
-        .with_inner_size([1060.0, 740.0])
-        .with_min_inner_size([820.0, 540.0])
+        .with_inner_size([1080.0, 740.0])
+        .with_min_inner_size([880.0, 540.0])
         .with_icon(Arc::new(icon));
 
     let native_options = eframe::NativeOptions {

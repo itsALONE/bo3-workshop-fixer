@@ -1,7 +1,9 @@
 use crate::formatting::{current_time_hms, format_bytes};
 use crate::keybinds::{self, KeybindsInspection, PRESET_KEYS, RestartKeybindConfig};
+use crate::platform;
 use crate::scanner::{FileStatus, MapEntry, MapStatus, ScanOptions, TargetPrefix};
 use crate::steam::{self, DetectionSource};
+use crate::updater::UpdateInfo;
 use crate::worker::{BackgroundWorker, FolderPickTarget, LogLevel, WorkerEvent};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Id, Key, Layout,
@@ -11,6 +13,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // High-Contrast Obsidian & BO3 Ember Palette
@@ -167,6 +170,8 @@ pub struct Bo3FixerApp {
     suggested_nested_path: Option<PathBuf>,
     free_disk_bytes: Option<u64>,
     bo3_running: bool,
+    bo3_launch_cooldown_until: Option<Instant>,
+    available_update: Option<UpdateInfo>,
 
     is_scanning: bool,
     browse_dialog_open: bool,
@@ -234,6 +239,8 @@ impl Bo3FixerApp {
             suggested_nested_path: None,
             free_disk_bytes: None,
             bo3_running: false,
+            bo3_launch_cooldown_until: None,
+            available_update: None,
             is_scanning: false,
             browse_dialog_open: false,
             progress: FixProgressState::default(),
@@ -293,6 +300,7 @@ impl Bo3FixerApp {
         }
 
         app.trigger_scan();
+        app.worker.spawn_update_check();
         app
     }
 
@@ -541,14 +549,44 @@ impl Bo3FixerApp {
 
     fn open_steam_workshop_page(&mut self, workshop_id: &str) {
         let url = format!("steam://url/CommunityFilePage/{workshop_id}");
-        match Command::new("explorer").arg(&url).spawn() {
-            Ok(_) => self.push_log(
+        match platform::open_url(&url) {
+            Ok(()) => self.push_log(
                 LogLevel::Info,
                 format!("Opened Steam Workshop page for ID {workshop_id}."),
             ),
             Err(e) => self.push_log(
                 LogLevel::Error,
                 format!("Failed to launch Steam URL '{url}': {e}"),
+            ),
+        }
+    }
+
+    fn launch_bo3(&mut self) {
+        if self.bo3_running {
+            return;
+        }
+        let url = "steam://rungameid/311210";
+        match platform::open_url(url) {
+            Ok(()) => {
+                self.bo3_launch_cooldown_until = Some(Instant::now() + Duration::from_secs(4));
+                self.push_log(
+                    LogLevel::Info,
+                    "Launching Black Ops III via Steam (steam://rungameid/311210)...".to_string(),
+                );
+            }
+            Err(e) => self.push_log(
+                LogLevel::Error,
+                format!("Failed to launch Black Ops III via Steam: {e}"),
+            ),
+        }
+    }
+
+    fn open_update_release_page(&mut self, url: &str) {
+        match platform::open_url(url) {
+            Ok(()) => self.push_log(LogLevel::Info, format!("Opened GitHub Release page: {url}")),
+            Err(e) => self.push_log(
+                LogLevel::Error,
+                format!("Failed to open browser for '{url}': {e}"),
             ),
         }
     }
@@ -592,6 +630,22 @@ impl Bo3FixerApp {
     fn poll_worker_events(&mut self) {
         while let Some(event) = self.worker.try_recv() {
             match event {
+                WorkerEvent::Bo3ProcessState(running) => {
+                    self.bo3_running = running;
+                    if running {
+                        self.bo3_launch_cooldown_until = None;
+                    }
+                }
+                WorkerEvent::UpdateAvailable(info) => {
+                    self.push_log(
+                        LogLevel::Info,
+                        format!(
+                            "Update available: {} (click the Update pill in the footer to open GitHub Releases).",
+                            info.tag_name
+                        ),
+                    );
+                    self.available_update = Some(info);
+                }
                 WorkerEvent::FolderPicked { target, path } => {
                     self.browse_dialog_open = false;
                     if let Some(selected) = path {
@@ -849,9 +903,9 @@ impl Bo3FixerApp {
                     };
                     draw_pill(ui, badge_text, badge_fg, badge_bg, badge_border);
 
-                    // Right-anchored Prefix Switch + Browse/Rescan/Keybinds; Path Edit fills remaining center width
-                    let right_reserved = 456.0;
-                    let path_width = (ui.available_width() - right_reserved).max(145.0);
+                    // Right-anchored Prefix Switch + Browse/Rescan/Keybinds/Launch BO3; Path Edit fills center
+                    let right_reserved = 548.0;
+                    let path_width = (ui.available_width() - right_reserved).max(120.0);
 
                     let (enter_pressed, edited) = ui
                         .add_enabled_ui(!busy, |ui| {
@@ -980,6 +1034,24 @@ impl Bo3FixerApp {
                         .clicked()
                     {
                         self.open_keybinds_modal();
+                    }
+
+                    let launching_cooldown = match self.bo3_launch_cooldown_until {
+                        Some(until) => {
+                            let now = Instant::now();
+                            if now < until {
+                                ui.ctx().request_repaint_after(until - now);
+                                true
+                            } else {
+                                self.bo3_launch_cooldown_until = None;
+                                false
+                            }
+                        }
+                        None => false,
+                    };
+
+                    if draw_launch_bo3_button(ui, self.bo3_running, launching_cooldown).clicked() {
+                        self.launch_bo3();
                     }
 
                     // Right-aligned Segmented Target Prefix Switch
@@ -1532,6 +1604,17 @@ impl Bo3FixerApp {
                             && let Some((ref txt, fg, bg, border)) = self.last_run_badge
                         {
                             draw_pill(ui, txt, fg, bg, border);
+                        }
+
+                        if let Some(update) = self.available_update.clone()
+                            && draw_update_pill(ui, &update.tag_name)
+                                .on_hover_text(format!(
+                                    "New release {} is available — click to open GitHub Releases",
+                                    update.tag_name
+                                ))
+                                .clicked()
+                        {
+                            self.open_update_release_page(&update.html_url);
                         }
                     });
                 });
@@ -3145,6 +3228,162 @@ fn draw_logs_toggle_button(
         },
         fg,
     );
+
+    resp
+}
+
+/// Compact top-toolbar button to launch Black Ops III via Steam or indicate it is already running.
+fn draw_launch_bo3_button(ui: &mut egui::Ui, running: bool, launching: bool) -> egui::Response {
+    let interactive = !running && !launching;
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+
+    let (label, fg, bg, border, width, tooltip) = if running {
+        (
+            "Running",
+            STATUS_GREEN,
+            STATUS_GREEN_BG,
+            STATUS_GREEN_BORDER,
+            84.0,
+            "BlackOps3.exe is currently running",
+        )
+    } else if launching {
+        (
+            "Starting...",
+            STATUS_YELLOW,
+            STATUS_YELLOW_BG,
+            STATUS_YELLOW_BORDER,
+            86.0,
+            "Waiting for Steam to launch Black Ops III...",
+        )
+    } else {
+        (
+            "Launch BO3",
+            TEXT_PRIMARY,
+            BG_SURFACE,
+            STATUS_GREEN_BORDER,
+            92.0,
+            "Launch Call of Duty: Black Ops III via Steam (steam://rungameid/311210)",
+        )
+    };
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), sense);
+    if interactive && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let fill = if interactive && resp.hovered() {
+        STATUS_GREEN_BG
+    } else {
+        bg
+    };
+    let stroke_color = if interactive && resp.hovered() {
+        STATUS_GREEN
+    } else {
+        border
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), fill);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, stroke_color),
+        egui::StrokeKind::Inside,
+    );
+
+    if running {
+        p.circle_filled(
+            Pos2::new(rect.min.x + 12.0, rect.center().y),
+            3.3,
+            STATUS_GREEN,
+        );
+        let galley = p.layout_no_wrap(label.to_string(), egui::FontId::proportional(11.5), fg);
+        let pos = Pos2::new(rect.min.x + 21.0, rect.center().y - galley.size().y * 0.5);
+        p.galley(pos, galley, fg);
+    } else if launching {
+        let galley = p.layout_no_wrap(label.to_string(), egui::FontId::proportional(11.5), fg);
+        let pos = Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        p.galley(pos, galley, fg);
+    } else {
+        // Crisp vector play triangle on the left
+        let cx = rect.min.x + 12.0;
+        let cy = rect.center().y;
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(cx - 2.5, cy - 4.0),
+                Pos2::new(cx + 4.0, cy),
+                Pos2::new(cx - 2.5, cy + 4.0),
+            ],
+            STATUS_GREEN,
+            Stroke::NONE,
+        ));
+        let galley = p.layout_no_wrap(label.to_string(), egui::FontId::proportional(11.5), fg);
+        let pos = Pos2::new(rect.min.x + 21.0, rect.center().y - galley.size().y * 0.5);
+        p.galley(pos, galley, fg);
+    }
+
+    resp.on_hover_text(tooltip)
+}
+
+/// Subtle, clickable footer update pill (`Update vX.Y.Z` + vector external-link arrow).
+fn draw_update_pill(ui: &mut egui::Ui, tag_name: &str) -> egui::Response {
+    let label = format!("Update {tag_name}");
+    let fg = STATUS_CYAN;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label, egui::FontId::proportional(11.0), fg);
+    let width = galley.size().x + 28.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 21.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let bg = if resp.hovered() {
+        Color32::from_rgb(20, 56, 80)
+    } else {
+        STATUS_CYAN_BG
+    };
+    let border = if resp.hovered() {
+        STATUS_CYAN
+    } else {
+        STATUS_CYAN_BORDER
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(10), bg);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let text_pos = Pos2::new(rect.min.x + 9.0, rect.center().y - galley.size().y * 0.5);
+    p.galley(text_pos, galley, fg);
+
+    // Crisp vector north-east arrow (`↗`)
+    let ax = rect.max.x - 10.0;
+    let ay = rect.center().y;
+    let stroke = Stroke::new(1.4, fg);
+    p.line_segment(
+        [Pos2::new(ax - 3.0, ay + 3.0), Pos2::new(ax + 3.0, ay - 3.0)],
+        stroke,
+    );
+    p.add(egui::Shape::line(
+        vec![
+            Pos2::new(ax - 1.5, ay - 3.0),
+            Pos2::new(ax + 3.0, ay - 3.0),
+            Pos2::new(ax + 3.0, ay + 1.5),
+        ],
+        stroke,
+    ));
 
     resp
 }
